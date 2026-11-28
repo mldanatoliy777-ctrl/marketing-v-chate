@@ -1,0 +1,1343 @@
+{
+  "id": "mvcPrototype01",
+  "name": "Маркетинг в чате — прототип (MAX → GigaChat → канал)",
+  "nodes": [
+    {
+      "id": "28a1956b-7bc6-4cbf-be32-cee0110ab790",
+      "name": "MAX",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        400
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "max-hook",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "webhookId": "9c5149a8-cbe8-42bb-add2-0de545d7f7f4"
+    },
+    {
+      "id": "02999551-20d2-4881-99ac-085f0064c52c",
+      "name": "Разобрать апдейт",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        400
+      ],
+      "parameters": {
+        "jsCode": "\nconst secret = String($env.MAX_WEBHOOK_SECRET || '');\nconst salonId = Number($env.SALON_ID || 1);\nreturn $input.all().map((it, i) => {\n  const h = it.json.headers || {};\n  const u = it.json.body || {};\n  const r = { kind: 'skip', salon_id: salonId, update_type: u.update_type };\n  const out = () => ({ json: r, pairedItem: { item: i } });\n  if (secret && h['x-max-bot-api-secret'] !== secret) return out();   // чужой запрос\n  const t = u.update_type;\n  if (t === 'bot_started') {\n    r.kind = 'start';\n    r.user_id = String(u.user?.user_id ?? '');\n  } else if (t === 'message_created') {\n    const m = u.message || {};\n    if (m.recipient?.chat_type && m.recipient.chat_type !== 'dialog') return out(); // сообщения в каналах/группах не трогаем\n    r.user_id = String(m.sender?.user_id ?? '');\n    const text = String(m.body?.text || '').trim();\n    const img = (m.body?.attachments || []).find(a => a.type === 'image');\n    r.photo_token = img?.payload?.token || null;\n    if (/^\\/start\\b/.test(text)) r.kind = 'start';\n    else if (!text && !r.photo_token) r.kind = 'empty';\n    else {\n      r.kind = 'new';\n      r.text = text || 'Описания нет, только фото букета. Напиши короткий пост о букете дня, не придумывая состав и цену.';\n    }\n  } else if (t === 'message_callback') {\n    const c = u.callback || {};\n    r.user_id = String(c.user?.user_id ?? '');\n    r.callback_id = c.callback_id;\n    r.message_id = u.message?.body?.mid || null;\n    const [action, id, idx] = String(c.payload || '').split(':');\n    r.kind = 'callback'; r.action = action; r.post_id = Number(id); r.idx = Number(idx || 0);\n  } else if (t === 'bot_added') {\n    r.kind = 'bot_added';\n    r.user_id = String(u.user?.user_id ?? '');\n    r.chat_id = String(u.chat_id ?? '');\n    r.is_channel = !!u.is_channel;\n  }\n  if (!r.user_id) r.kind = 'skip';\n  return out();\n});\n"
+      }
+    },
+    {
+      "id": "5c37d3e6-a9d8-4497-ba60-6355d6184d62",
+      "name": "Есть что делать?",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        440,
+        400
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 2,
+        "output": "={{ $json.kind === 'skip' ? 1 : 0 }}"
+      }
+    },
+    {
+      "id": "f3d6f7f9-cbe0-4e13-94b1-6cb887a069c7",
+      "name": "Доступ",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        660,
+        400
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH s AS (SELECT * FROM salons WHERE id = ($1::jsonb->>'salon_id')::bigint),\nclaim AS (\n  UPDATE salons SET owner_chat_ids = ARRAY[$1::jsonb->>'user_id']\n  WHERE id = ($1::jsonb->>'salon_id')::bigint AND cardinality(owner_chat_ids) = 0\n  RETURNING 1)\nSELECT (($1::jsonb->>'user_id') = ANY(s.owner_chat_ids) OR EXISTS (SELECT 1 FROM claim)) AS allowed,\n       EXISTS (SELECT 1 FROM claim) AS claimed\nFROM s;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify({ salon_id: $json.salon_id, user_id: $json.user_id }) }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "mvcPostgres01",
+          "name": "MVC Postgres"
+        }
+      }
+    },
+    {
+      "id": "592f8007-3f1f-406b-9032-3e8f987e9cb8",
+      "name": "Учесть доступ",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        400
+      ],
+      "parameters": {
+        "jsCode": "\nreturn $input.all().map((it, i) => {\n  const src = $('Разобрать апдейт').itemMatching(i).json;\n  const r = { ...src, allowed: !!it.json.allowed, claimed: !!it.json.claimed };\n  if (!r.allowed) r.kind = 'denied';\n  return { json: r, pairedItem: { item: i } };\n});\n"
+      }
+    },
+    {
+      "id": "01678bd8-1c51-442a-a288-8cb0d2b9fefc",
+      "name": "Тип",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1100,
+        400
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 7,
+        "output": "={{ ({start:0, empty:1, denied:2, new:3, callback:4, bot_added:5})[$json.kind] ?? 6 }}"
+      }
+    },
+    {
+      "id": "02efc811-66fc-4b06-9676-aa42e7da99bf",
+      "name": "Привет",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1380,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.MAX_API_BASE || 'https://platform-api2.max.ru' }}/messages?user_id={{ $json.user_id }}",
+        "options": {
+          "allowUnauthorizedCerts": true
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: ($json.claimed\n  ? 'Готово, вы владелец этого бота. Теперь добавьте бота администратором в канал салона — я сам его запомню. Потом присылайте фото букета с подписью.'\n  : 'Здравствуйте! Пришлите фото букета с подписью или просто текст: что за букет, повод, цена. Я напишу 3 варианта поста, вы выберете один — и он выйдет в канал.') }) }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ $env.MAX_BOT_TOKEN }}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "77de40c5-6547-4990-940e-41da05a37d24",
+      "name": "Подсказка",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1380,
+        120
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.MAX_API_BASE || 'https://platform-api2.max.ru' }}/messages?user_id={{ $json.user_id }}",
+        "options": {
+          "allowUnauthorizedCerts": true
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: 'Пришлите фото букета с подписью или текст — из этого я сделаю пост.' }) }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ $env.MAX_BOT_TOKEN }}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "fa5bcb52-84bd-425c-b9e5-088ffb459c8e",
+      "name": "Нет доступа",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1380,
+        240
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.MAX_API_BASE || 'https://platform-api2.max.ru' }}/messages?user_id={{ $json.user_id }}",
+        "options": {
+          "allowUnauthorizedCerts": true
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: 'Нет доступа: у этого бота уже есть владелец. Ваш id: ' + $json.user_id }) }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ $env.MAX_BOT_TOKEN }}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "4642b00f-3dd2-47e7-9da3-42dbb5b8bf45",
+      "name": "Принял",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1380,
+        360
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.MAX_API_BASE || 'https://platform-api2.max.ru' }}/messages?user_id={{ $json.user_id }}",
+        "options": {
+          "allowUnauthorizedCerts": true
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: 'Принял, пишу 3 варианта…' }) }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ $env.MAX_BOT_TOKEN }}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "7aed91f2-30a2-4231-a06d-678ea96c57ea",
+      "name": "Создать черновик",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1380,
+        480
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO posts (salon_id, source_text, photo_file_id, review_chat_id)\nSELECT (p->>'salon_id')::bigint, p->>'text', p->>'photo', p->>'user_id'\nFROM (SELECT $1::jsonb AS p) x\nRETURNING id AS post_id;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify({ salon_id: $json.salon_id, text: $json.text, photo: $json.photo_token, user_id: $json.user_id }) }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "mvcPostgres01",
+          "name": "MVC Postgres"
+        }
+      }
+    },
+    {
+      "id": "4abb64d2-a620-4ec2-a3a1-201052b7d53f",
+      "name": "Запомнить канал",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1380,
+        1300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE salons SET max_channel_id = x.p->>'chat_id'\nFROM (SELECT $1::jsonb AS p) x\nWHERE salons.id = (x.p->>'salon_id')::bigint\nRETURNING salons.id;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify({ salon_id: $json.salon_id, chat_id: $json.chat_id }) }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "mvcPostgres01",
+          "name": "MVC Postgres"
+        }
+      }
+    },
+    {
+      "id": "7f19ca79-e375-45a7-8a32-3f1793d71f24",
+      "name": "Сообщить: канал подключён",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1620,
+        1300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.MAX_API_BASE || 'https://platform-api2.max.ru' }}/messages?user_id={{ $('Учесть доступ').item.json.user_id }}",
+        "options": {
+          "allowUnauthorizedCerts": true
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: 'Канал подключён ✅ Теперь присылайте фото букета с подписью — пост выйдет туда.' }) }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ $env.MAX_BOT_TOKEN }}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "a80f521f-7bcc-494e-8714-431e4580695d",
+      "name": "Ответ на кнопку",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1380,
+        640
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.MAX_API_BASE || 'https://platform-api2.max.ru' }}/answers?callback_id={{ encodeURIComponent($json.callback_id) }}",
+        "options": {
+          "allowUnauthorizedCerts": true
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ notification: 'Принято' }) }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ $env.MAX_BOT_TOKEN }}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "f5eff9b0-4eed-4582-bf17-fb98a61d01c6",
+      "name": "Действие",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1380,
+        800
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 4,
+        "output": "={{ ({pick:0, redo:1, cancel:2})[$json.action] ?? 3 }}"
+      }
+    },
+    {
+      "id": "0118cb34-a95e-4dfb-9b6b-c9125174f887",
+      "name": "Одобрить",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1620,
+        700
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE posts SET status = 'approved',\n       chosen_index = (x.p->>'idx')::int,\n       final_text = posts.variants->>((x.p->>'idx')::int)\nFROM (SELECT $1::jsonb AS p) x, salons s\nWHERE posts.id = (x.p->>'post_id')::bigint AND posts.status = 'drafted' AND s.id = posts.salon_id\nRETURNING posts.id AS post_id, posts.final_text, posts.photo_file_id, posts.review_chat_id, posts.chosen_index,\n          s.max_channel_id AS channel_id, (x.p->>'message_id') AS message_id;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify({ post_id: $json.post_id, idx: $json.idx, message_id: $json.message_id }) }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "mvcPostgres01",
+          "name": "MVC Postgres"
+        }
+      }
+    },
+    {
+      "id": "ccb16f57-b355-4dad-b49a-4f34d0fc2bf1",
+      "name": "Есть пост?",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1840,
+        700
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 2,
+        "output": "={{ $json.post_id ? 0 : 1 }}"
+      }
+    },
+    {
+      "id": "2bc967ad-f377-4624-a7ad-f890f6e94324",
+      "name": "Есть канал?",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        2060,
+        700
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 2,
+        "output": "={{ $json.channel_id ? 0 : 1 }}"
+      }
+    },
+    {
+      "id": "b12ff026-bf8f-4bad-9d5a-fe78167034b5",
+      "name": "Вернуть в черновики",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2280,
+        860
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE posts SET status = 'drafted'\nFROM (SELECT $1::jsonb AS p) x WHERE posts.id = (x.p->>'post_id')::bigint\nRETURNING posts.id AS post_id, posts.review_chat_id;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify({ post_id: $json.post_id }) }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "mvcPostgres01",
+          "name": "MVC Postgres"
+        }
+      }
+    },
+    {
+      "id": "ae59afe8-3138-4c11-8311-1dca60a044e7",
+      "name": "Сообщить: нет канала",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2500,
+        860
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.MAX_API_BASE || 'https://platform-api2.max.ru' }}/messages?user_id={{ $json.review_chat_id }}",
+        "options": {
+          "allowUnauthorizedCerts": true
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: 'Бот ещё не добавлен в канал. Добавьте его администратором в канал салона и нажмите вариант ещё раз.' }) }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ $env.MAX_BOT_TOKEN }}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "bcc0940d-c7ed-4f8f-8d25-c77f84a68757",
+      "name": "Опубликовать в канал",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2280,
+        640
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.MAX_API_BASE || 'https://platform-api2.max.ru' }}/messages?chat_id={{ $json.channel_id }}",
+        "options": {
+          "allowUnauthorizedCerts": true
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.photo_file_id\n  ? { text: $json.final_text, attachments: [ { type: 'image', payload: { token: $json.photo_file_id } } ] }\n  : { text: $json.final_text }) }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ $env.MAX_BOT_TOKEN }}"
+            }
+          ]
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 5,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "0a075d33-487c-48ba-84f2-e4a3e04e5069",
+      "name": "Отметить опубликовано",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2500,
+        580
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE posts SET status = 'published',\n       published = posts.published || jsonb_build_object('max', x.p->'mid'), error = NULL\nFROM (SELECT $1::jsonb AS p) x\nWHERE posts.id = (x.p->>'post_id')::bigint\nRETURNING posts.id AS post_id, posts.review_chat_id, posts.chosen_index, (x.p->>'message_id') AS message_id;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify({ post_id: $('Одобрить').item.json.post_id, message_id: $('Одобрить').item.json.message_id, mid: $json.message?.body?.mid ?? null }) }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "mvcPostgres01",
+          "name": "MVC Postgres"
+        }
+      }
+    },
+    {
+      "id": "29f6b7e1-2372-4a21-ba54-d06a7666ab31",
+      "name": "Сообщить: опубликовано",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2720,
+        580
+      ],
+      "parameters": {
+        "method": "PUT",
+        "url": "={{ $env.MAX_API_BASE || 'https://platform-api2.max.ru' }}/messages?message_id={{ encodeURIComponent($json.message_id) }}",
+        "options": {
+          "allowUnauthorizedCerts": true
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: '✅ Черновик #' + $json.post_id + ' опубликован (вариант ' + ($json.chosen_index + 1) + ').', attachments: [] }) }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ $env.MAX_BOT_TOKEN }}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "becd084d-e93b-460f-b3ec-3d325b1e4df9",
+      "name": "Ошибка публикации",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2500,
+        720
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE posts SET status = 'failed', error = x.p->>'error'\nFROM (SELECT $1::jsonb AS p) x\nWHERE posts.id = (x.p->>'post_id')::bigint\nRETURNING posts.id AS post_id, posts.review_chat_id, posts.error;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify({ post_id: $('Одобрить').item.json.post_id, error: String($json.error?.message || JSON.stringify($json.error || $json)).slice(0, 500) }) }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "mvcPostgres01",
+          "name": "MVC Postgres"
+        }
+      }
+    },
+    {
+      "id": "aa5f93ee-9173-4851-bcc6-286cb1c65391",
+      "name": "Сообщить: ошибка",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2720,
+        720
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.MAX_API_BASE || 'https://platform-api2.max.ru' }}/messages?user_id={{ $json.review_chat_id }}",
+        "options": {
+          "allowUnauthorizedCerts": true
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: '❌ Не удалось опубликовать черновик #' + $json.post_id + ': ' + $json.error + '\\nПроверьте, что бот — администратор канала.',\n  attachments: [ { type: 'inline_keyboard', payload: { buttons: [[ { type: 'callback', text: '🔁 Переписать и попробовать снова', payload: 'redo:' + $json.post_id } ]] } } ] }) }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ $env.MAX_BOT_TOKEN }}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cb52b5f5-0306-4162-a753-d7560d406f0e",
+      "name": "На переписывание",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1620,
+        900
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE posts SET status = 'new'\nFROM (SELECT $1::jsonb AS p) x\nWHERE posts.id = (x.p->>'post_id')::bigint AND posts.status IN ('new','drafted','failed')\nRETURNING posts.id AS post_id;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify({ post_id: $json.post_id, idx: $json.idx, message_id: $json.message_id }) }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "mvcPostgres01",
+          "name": "MVC Postgres"
+        }
+      }
+    },
+    {
+      "id": "2a1c5daf-b527-438d-9de8-ea6ff1d69e45",
+      "name": "Есть пост? (переписать)",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1840,
+        900
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 2,
+        "output": "={{ $json.post_id ? 0 : 1 }}"
+      }
+    },
+    {
+      "id": "48c36cdf-34cb-4156-8432-43331929ef20",
+      "name": "Сообщить: переписываю",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2060,
+        980
+      ],
+      "parameters": {
+        "method": "PUT",
+        "url": "={{ $env.MAX_API_BASE || 'https://platform-api2.max.ru' }}/messages?message_id={{ encodeURIComponent($('Действие').item.json.message_id) }}",
+        "options": {
+          "allowUnauthorizedCerts": true
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: '✍️ Переписываю черновик #' + $json.post_id + '…', attachments: [] }) }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ $env.MAX_BOT_TOKEN }}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "82c3cebd-da78-4e7e-aab2-8c154569f483",
+      "name": "Отменить",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1620,
+        1100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE posts SET status = 'rejected'\nFROM (SELECT $1::jsonb AS p) x\nWHERE posts.id = (x.p->>'post_id')::bigint AND posts.status IN ('new','drafted','failed')\nRETURNING posts.id AS post_id, posts.review_chat_id, (x.p->>'message_id') AS message_id;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify({ post_id: $json.post_id, idx: $json.idx, message_id: $json.message_id }) }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "mvcPostgres01",
+          "name": "MVC Postgres"
+        }
+      }
+    },
+    {
+      "id": "26fa34d9-dff2-452c-9485-816475262755",
+      "name": "Есть пост? (отмена)",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1840,
+        1100
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 2,
+        "output": "={{ $json.post_id ? 0 : 1 }}"
+      }
+    },
+    {
+      "id": "1f8c75a2-6794-45fd-8b3c-c2c820adca54",
+      "name": "Сообщить: отменено",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2060,
+        1100
+      ],
+      "parameters": {
+        "method": "PUT",
+        "url": "={{ $env.MAX_API_BASE || 'https://platform-api2.max.ru' }}/messages?message_id={{ encodeURIComponent($json.message_id) }}",
+        "options": {
+          "allowUnauthorizedCerts": true
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: '🚫 Черновик #' + $json.post_id + ' отменён.', attachments: [] }) }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ $env.MAX_BOT_TOKEN }}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "bcdbdb5f-9bbf-434d-8a5c-6bcdf6620570",
+      "name": "Есть пост? (новый)",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1620,
+        480
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 2,
+        "output": "={{ $json.post_id ? 0 : 1 }}"
+      }
+    },
+    {
+      "id": "50cbc353-f3cd-41bb-a6b5-e950c570b22f",
+      "name": "Данные поста",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2060,
+        400
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT p.id AS post_id, p.source_text, p.review_chat_id, s.style_prompt\nFROM posts p JOIN salons s ON s.id = p.salon_id\nWHERE p.id = ($1::jsonb->>'post_id')::bigint;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify({ post_id: $json.post_id }) }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "mvcPostgres01",
+          "name": "MVC Postgres"
+        }
+      }
+    },
+    {
+      "id": "09ae76c9-809f-4782-a192-9df7dd3453d4",
+      "name": "RqUID",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2280,
+        400
+      ],
+      "parameters": {
+        "jsCode": "\nconst uuid = () => 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {\n  const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);\n});\nreturn $input.all().map((it, i) => ({ json: { ...it.json, rquid: uuid() }, pairedItem: { item: i } }));\n"
+      }
+    },
+    {
+      "id": "d210d59d-5b68-47dd-8c01-e61fceaedeb1",
+      "name": "GigaChat: токен",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2500,
+        400
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.GIGACHAT_OAUTH_URL || 'https://ngw.devices.sberbank.ru:9443/api/v2/oauth' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Basic {{ $env.GIGACHAT_AUTH_KEY }}"
+            },
+            {
+              "name": "RqUID",
+              "value": "={{ $json.rquid }}"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "scope",
+              "value": "={{ $env.GIGACHAT_SCOPE || 'GIGACHAT_API_PERS' }}"
+            }
+          ]
+        },
+        "options": {
+          "allowUnauthorizedCerts": true
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "dec24da9-6006-45a0-ba46-25467bdd442b",
+      "name": "GigaChat: варианты",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2720,
+        400
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.GIGACHAT_API_URL || 'https://gigachat.devices.sberbank.ru/api/v1' }}/chat/completions",
+        "options": {
+          "allowUnauthorizedCerts": true
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  model: 'GigaChat',\n  temperature: 0.8,\n  max_tokens: 1500,\n  messages: [\n    { role: 'system', content: $('RqUID').item.json.style_prompt + '\\n\\nЗадача: напиши ровно 3 разных варианта поста. Раздели варианты отдельной строкой ===. Не пиши заголовков вроде «Вариант 1» и не добавляй пояснений.' },\n    { role: 'user', content: 'Что прислал салон: ' + $('RqUID').item.json.source_text }\n  ]\n}) }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $json.access_token }}"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "f50dda1b-9352-47e4-9041-89d7b37eadff",
+      "name": "Разобрать варианты",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2940,
+        400
+      ],
+      "parameters": {
+        "jsCode": "\nreturn $input.all().map((it, i) => {\n  const src = $('RqUID').itemMatching(i).json;\n  const content = String(it.json.choices?.[0]?.message?.content || '');\n  let variants = content.split(/\\n?\\s*={3,}\\s*\\n?/)\n    .map(v => v.replace(/^\\s*(вариант\\s*\\d+\\s*[:.)\\-—]?|\\d\\s*[).:])\\s*/i, '').trim())\n    .filter(v => v.length > 0)\n    .slice(0, 3);\n  if (!variants.length) variants = ['(GigaChat вернул пустой ответ — нажмите «Переписать»)'];\n  return { json: { post_id: src.post_id, review_chat_id: src.review_chat_id, variants }, pairedItem: { item: i } };\n});\n"
+      }
+    },
+    {
+      "id": "b9a6a5b4-50f4-4e98-aad1-1fc1de85986a",
+      "name": "Сохранить варианты",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        3160,
+        400
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE posts SET variants = x.p->'variants', status = 'drafted', error = NULL\nFROM (SELECT $1::jsonb AS p) x\nWHERE posts.id = (x.p->>'post_id')::bigint\nRETURNING posts.id AS post_id, posts.review_chat_id, posts.variants;",
+        "options": {
+          "queryReplacement": "={{ JSON.stringify({ post_id: $json.post_id, variants: $json.variants }) }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "mvcPostgres01",
+          "name": "MVC Postgres"
+        }
+      }
+    },
+    {
+      "id": "6e3b9ae1-b19f-4965-accb-d1876749a8ed",
+      "name": "На одобрение",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3380,
+        400
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.MAX_API_BASE || 'https://platform-api2.max.ru' }}/messages?user_id={{ $json.review_chat_id }}",
+        "options": {
+          "allowUnauthorizedCerts": true
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ (() => {\n  const v = Array.isArray($json.variants) ? $json.variants : JSON.parse($json.variants);\n  const id = $json.post_id;\n  const text = ('Черновик #' + id + '\\n\\n' + v.map((t, i) => (i + 1) + ') ' + t).join('\\n\\n') + '\\n\\nКакой публикуем?').slice(0, 3900);\n  return JSON.stringify({\n    text,\n    attachments: [ { type: 'inline_keyboard', payload: { buttons: [\n      v.map((t, i) => ({ type: 'callback', text: 'Вариант ' + (i + 1), payload: 'pick:' + id + ':' + i })),\n      [ { type: 'callback', text: '✍️ Переписать', payload: 'redo:' + id }, { type: 'callback', text: '🚫 Отменить', payload: 'cancel:' + id } ]\n    ] } } ]\n  });\n})() }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ $env.MAX_BOT_TOKEN }}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "dcaf94c9-09fc-43e5-906f-4f6d53790fb6",
+      "name": "Сообщить: ИИ недоступен",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2940,
+        620
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.MAX_API_BASE || 'https://platform-api2.max.ru' }}/messages?user_id={{ $('RqUID').item.json.review_chat_id }}",
+        "options": {
+          "allowUnauthorizedCerts": true
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text: '⚠️ GigaChat не ответил для черновика #' + $('RqUID').item.json.post_id + '. Проверьте ключ GigaChat. Ошибка: ' + String($json.error?.message || '').slice(0, 300),\n  attachments: [ { type: 'inline_keyboard', payload: { buttons: [[ { type: 'callback', text: '🔁 Попробовать снова', payload: 'redo:' + $('RqUID').item.json.post_id } ]] } } ] }) }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ $env.MAX_BOT_TOKEN }}"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "connections": {
+    "MAX": {
+      "main": [
+        [
+          {
+            "node": "Разобрать апдейт",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Разобрать апдейт": {
+      "main": [
+        [
+          {
+            "node": "Есть что делать?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Есть что делать?": {
+      "main": [
+        [
+          {
+            "node": "Доступ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Доступ": {
+      "main": [
+        [
+          {
+            "node": "Учесть доступ",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Учесть доступ": {
+      "main": [
+        [
+          {
+            "node": "Тип",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Тип": {
+      "main": [
+        [
+          {
+            "node": "Привет",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Подсказка",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Нет доступа",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Принял",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Создать черновик",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Ответ на кнопку",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Действие",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Запомнить канал",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Запомнить канал": {
+      "main": [
+        [
+          {
+            "node": "Сообщить: канал подключён",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Действие": {
+      "main": [
+        [
+          {
+            "node": "Одобрить",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "На переписывание",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Отменить",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Одобрить": {
+      "main": [
+        [
+          {
+            "node": "Есть пост?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Есть пост?": {
+      "main": [
+        [
+          {
+            "node": "Есть канал?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Есть канал?": {
+      "main": [
+        [
+          {
+            "node": "Опубликовать в канал",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Вернуть в черновики",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Вернуть в черновики": {
+      "main": [
+        [
+          {
+            "node": "Сообщить: нет канала",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Опубликовать в канал": {
+      "main": [
+        [
+          {
+            "node": "Отметить опубликовано",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Ошибка публикации",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Отметить опубликовано": {
+      "main": [
+        [
+          {
+            "node": "Сообщить: опубликовано",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ошибка публикации": {
+      "main": [
+        [
+          {
+            "node": "Сообщить: ошибка",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "На переписывание": {
+      "main": [
+        [
+          {
+            "node": "Есть пост? (переписать)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Есть пост? (переписать)": {
+      "main": [
+        [
+          {
+            "node": "Сообщить: переписываю",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Данные поста",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Отменить": {
+      "main": [
+        [
+          {
+            "node": "Есть пост? (отмена)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Есть пост? (отмена)": {
+      "main": [
+        [
+          {
+            "node": "Сообщить: отменено",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Создать черновик": {
+      "main": [
+        [
+          {
+            "node": "Есть пост? (новый)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Есть пост? (новый)": {
+      "main": [
+        [
+          {
+            "node": "Данные поста",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Данные поста": {
+      "main": [
+        [
+          {
+            "node": "RqUID",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "RqUID": {
+      "main": [
+        [
+          {
+            "node": "GigaChat: токен",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GigaChat: токен": {
+      "main": [
+        [
+          {
+            "node": "GigaChat: варианты",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Сообщить: ИИ недоступен",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GigaChat: варианты": {
+      "main": [
+        [
+          {
+            "node": "Разобрать варианты",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Сообщить: ИИ недоступен",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Разобрать варианты": {
+      "main": [
+        [
+          {
+            "node": "Сохранить варианты",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Сохранить варианты": {
+      "main": [
+        [
+          {
+            "node": "На одобрение",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Moscow"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

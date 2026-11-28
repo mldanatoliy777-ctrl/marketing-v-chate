@@ -1,0 +1,10 @@
+# https для вебхука MAX. Сертификат Let's Encrypt выпускается автоматически.
+# Наружу отдаётся только /webhook/*, редактор n8n снаружи закрыт.
+{$DOMAIN} {
+	handle /webhook/* {
+		reverse_proxy n8n:5678
+	}
+	handle {
+		respond "ok" 200
+	}
+}
